@@ -53,7 +53,8 @@ import functools
 
 __all__ = ["Text", "Paragraph", "MarkupText", "register_font"]
 
-
+import arabic_reshaper
+from bidi.algorithm import get_display
 import copy
 import hashlib
 import re
@@ -149,6 +150,10 @@ class Paragraph(VGroup):
 
     """
 
+
+    
+
+
     def __init__(
         self,
         *text: str,
@@ -172,46 +177,42 @@ class Paragraph(VGroup):
         self.move_to(np.array([0, 0, 0]))
         if self.alignment:
             self._set_all_lines_alignments(self.alignment)
+    
+    def supports_arabic(text: str) -> bool:
+        for ch in text:
+            if '\u0600' <= ch <= '\u06FF':  # Arabic Unicode block
+                return True
+        return False
 
-    def _gen_chars(self, lines_str_list: list) -> VGroup:
-        """Function to convert a list of plain strings to a VGroup of VGroups of chars.
+    if supports_arabic(text):
+        # prepare Arabic correctly
+        reshaped = arabic_reshaper.reshape(text)
+        text = get_display(reshaped)  # reverses and applies BiDi
+        self.original_text = text
 
-        Parameters
-        ----------
-        lines_str_list
-            List of plain text strings.
-
-        Returns
-        -------
-        :class:`~.VGroup`
-            The generated 2d-VGroup of chars.
-        """
-        char_index_counter = 0
+    def _gen_chars(self):
+    # Arabic must NOT be split into glyphs
+        if supports_arabic(self.original_text):
+            return VGroup(self)
+        
+        # Original behavior for Latin, Japanese, etc.
         chars = self.get_group_class()()
-        for line_no in range(len(lines_str_list)):
-            line_str = lines_str_list[line_no]
-            # Count all the characters in line_str
-            # Spaces may or may not count as characters
-            if self.consider_spaces_as_chars:
-                char_count = len(line_str)
+        submobjects_char_index = 0
+        for char_index in range(len(self.text)):
+            if self.text[char_index].isspace():
+                space = Dot(radius=0, fill_opacity=0, stroke_opacity=0)
+                if char_index == 0:
+                    space.move_to(self.submobjects[submobjects_char_index].get_center())
+                else:
+                    space.move_to(
+                        self.submobjects[submobjects_char_index - 1].get_center(),
+                    )
+                chars.add(space)
             else:
-                char_count = 0
-                for char in line_str:
-                    if not char.isspace():
-                        char_count += 1
-
-            chars.add(self.get_group_class()())
-            chars[line_no].add(
-                *self.lines_text.chars[
-                    char_index_counter : char_index_counter + char_count
-                ]
-            )
-            char_index_counter += char_count
-            if self.consider_spaces_as_chars:
-                # If spaces count as characters, count the extra \n character
-                # which separates Paragraph's lines to avoid issues
-                char_index_counter += 1
+                chars.add(self.submobjects[submobjects_char_index])
+                submobjects_char_index += 1
         return chars
+
 
     def _set_all_lines_alignments(self, alignment: str) -> Paragraph:
         """Function to set all line's alignment to a specific value.
@@ -795,6 +796,24 @@ class Text(SVGMobject):
 
     def _text2svg(self, color: ParsableManimColor) -> str:
         """Convert the text to SVG using Pango."""
+
+        def contains_arabic(s: str) -> bool:
+            return any("\u0600" <= ch <= "\u06FF" for ch in s)
+
+        # ------------------------------
+        # Arabic shaping patch (OPTION A)
+        # ------------------------------
+        text_for_svg = self.text
+        if contains_arabic(text_for_svg):
+            # reshape Arabic letters so they connect
+            reshaped = arabic_reshaper.reshape(text_for_svg)
+            # apply bidi reordering (RTL)
+            text_for_svg = get_display(reshaped)
+
+        # ------------------------------
+        # original Manim logic continues
+        # ------------------------------
+
         size = self._font_size
         line_spacing = self.line_spacing
         size /= TEXT2SVG_ADJUSTMENT_FACTOR
@@ -803,6 +822,7 @@ class Text(SVGMobject):
         dir_name = config.get_dir("text_dir")
         if not dir_name.is_dir():
             dir_name.mkdir(parents=True)
+
         hash_name = self._text2hash(color)
         file_name = dir_name / (hash_name + ".svg")
 
@@ -823,10 +843,11 @@ class Text(SVGMobject):
                 START_Y,
                 width,
                 height,
-                self.text,
+                text_for_svg,   # <<— final Arabic-shaped text used
             )
 
         return svg_file
+
 
     def init_colors(self, propagate_colors: bool = True) -> Self:
         if config.renderer == RendererType.OPENGL:
